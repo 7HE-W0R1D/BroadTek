@@ -103,6 +103,9 @@ static uint64_t g_adv_injected, g_adv_inj_timeouts, g_adv_inj_failed, g_adv_inj_
 static uint8_t g_adv_inj_status = 0xff;
 static OSNumber *g_n_adv_injected, *g_n_adv_inj_timeouts, *g_n_adv_inj_failed, *g_n_adv_inj_cc;
 static OSNumber *g_n_adv_inj_status;
+static bool g_evtmask2_off;             /* -broadtekem2off */
+static uint64_t g_evtmask2_fixed, g_evtmask2_listed;
+static OSNumber *g_n_evtmask2_fixed, *g_n_evtmask2_listed;
 static uint64_t g_maps_installed;
 static OSNumber *g_n_maps_installed;
 
@@ -1276,6 +1279,51 @@ static void completionTrampoline(void *owner, void *parameter, IOReturn status, 
                         orig.action(owner != nullptr ? owner : orig.owner, orig.parameter,
                                     status, deliver);
                     return;
+                }
+
+                /* Set Event Mask Page 2 (0x0C63). Fallback for controllers that
+                 * refuse it: the events this page enables are optional, so
+                 * report success rather than let bluetoothd abort the HCI init
+                 * ("SetEventMaskPage2 returned STATUS 46"). The RTL8922A
+                 * accepts the command; its problem is the supported-commands
+                 * list, handled below. */
+                if (buf[0] == 0x0e && len >= 6 && buf[3] == 0x63 && buf[4] == 0x0c &&
+                    buf[5] != 0x00 && !g_evtmask2_off) {
+                    g_evtmask2_fixed++;
+                    if (g_n_evtmask2_fixed != nullptr)
+                        g_n_evtmask2_fixed->setValue(g_evtmask2_fixed);
+                    SYSLOG("broadtek", "Set Event Mask Page 2 refused (0x%02x), reported as success",
+                           buf[5]);
+                    buf[5] = 0x00;
+                    writeMD(md, buf, len);
+                }
+                /* The same refusal as a Command Status (status, num_packets,
+                 * opcode): bluetoothd would wait for a Command Complete, so
+                 * turn it into one, same length. */
+                if (buf[0] == 0x0f && len == 6 && buf[4] == 0x63 && buf[5] == 0x0c &&
+                    buf[2] != 0x00 && !g_evtmask2_off) {
+                    g_evtmask2_fixed++;
+                    if (g_n_evtmask2_fixed != nullptr)
+                        g_n_evtmask2_fixed->setValue(g_evtmask2_fixed);
+                    SYSLOG("broadtek", "Set Event Mask Page 2 status 0x%02x, reported as complete",
+                           buf[2]);
+                    const uint8_t np = buf[3];
+                    buf[0] = 0x0e; buf[1] = 0x04; buf[2] = np;
+                    buf[3] = 0x63; buf[4] = 0x0c; buf[5] = 0x00;
+                    writeMD(md, buf, len);
+                }
+                /* bluetoothd only sends 0x0C63 if Read Local Supported
+                 * Commands (0x1002) lists it (octet 22, bit 2); otherwise it
+                 * fails the init itself, without asking the controller.
+                 * Reply: num_packets, opcode, status, 64 octets. */
+                if (buf[0] == 0x0e && len >= 6 + 23 && buf[3] == 0x02 && buf[4] == 0x10 &&
+                    buf[5] == 0x00 && !(buf[6 + 22] & 0x04) && !g_evtmask2_off) {
+                    buf[6 + 22] |= 0x04;
+                    writeMD(md, buf, len);
+                    g_evtmask2_listed++;
+                    if (g_n_evtmask2_listed != nullptr)
+                        g_n_evtmask2_listed->setValue(g_evtmask2_listed);
+                    SYSLOG("broadtek", "Set Event Mask Page 2 added to the supported commands");
                 }
 
                 /* Command Complete: num_packets, opcode, status, ...
@@ -2490,6 +2538,9 @@ void BRTK::init()
     g_n_adv_inj_failed   = makeCounter("broadtek-adv-inj-failed");
     g_n_adv_inj_cc       = makeCounter("broadtek-adv-inj-replies");
     g_n_adv_inj_status   = makeCounter("broadtek-adv-inj-status");
+    g_evtmask2_off       = checkKernelArgument("-broadtekem2off");
+    g_n_evtmask2_fixed   = makeCounter("broadtek-evtmask2-fixed");
+    g_n_evtmask2_listed  = makeCounter("broadtek-evtmask2-listed");
     g_n_maps_installed   = makeCounter("broadtek-maps-installed");
     g_n_hooks     = makeCounter("broadtek-hooks");
     g_n_cmds      = makeCounter("broadtek-commands");
